@@ -23,16 +23,22 @@ defined( 'ABSPATH' ) || exit;
  */
 final class Runtime {
 
+	/** @var array<string, ProductRuntime> */
 	private static $products = array();
 
+	/** @var SiteIdentity|null */
 	private static $site_identity;
 
+	/** @var array<string, string> */
 	private static $queued_products = array();
 
+	/** @var bool */
 	private static $shutdown_registered = false;
 
+	/** @var array<string, bool> */
 	private static $flushing_products = array();
 
+	/** @param array<string, mixed> $descriptor Product registration. */
 	public static function boot( array $descriptor ): bool {
 		try {
 			$adapter = self::adapter( $descriptor );
@@ -53,7 +59,6 @@ final class Runtime {
 			}
 			$scheduler = new Scheduler( $product, $state, $adapter );
 			$transport = new Transport( $state, $identity, self::$site_identity );
-			$scheduler->register();
 
 			self::$products[ $product ] = array(
 				'adapter'   => $adapter,
@@ -66,10 +71,25 @@ final class Runtime {
 			);
 
 			if ( $adapter->signal_sharing_enabled() && $consent->enabled() ) {
+				$device = $identity->device_id();
+				if ( '' === $device ) {
+					unset( self::$products[ $product ] );
+					if ( ! did_action( 'plugins_loaded' ) ) {
+						add_action(
+							'plugins_loaded',
+							static function () use ( $descriptor ) {
+								self::boot( $descriptor );
+							},
+							PHP_INT_MAX
+						);
+					}
+					return false;
+				}
 				CounterStore::ensure_schema();
-				$scheduler->activate( $adapter->install_id(), $identity->device_id() );
+				$scheduler->activate( $adapter->install_id(), $device );
 				self::recognize_product_version( $product, self::$products[ $product ], $established_signal_state );
 			}
+			$scheduler->register();
 			return true;
 		} catch ( \Throwable $error ) {
 			return false;
@@ -85,8 +105,12 @@ final class Runtime {
 		if ( ! $runtime['consent']->enable( $source, $notice_version ) ) {
 			return false;
 		}
+		$device = $runtime['identity']->device_id();
+		if ( '' === $device ) {
+			return false;
+		}
 		CounterStore::ensure_schema();
-		$runtime['scheduler']->activate( $runtime['adapter']->install_id(), $runtime['identity']->device_id() );
+		$runtime['scheduler']->activate( $runtime['adapter']->install_id(), $device );
 		self::recognize_product_version( $product, $runtime, $established_signal_state );
 		self::queue_immediate( $product, $runtime );
 		return true;
@@ -112,6 +136,7 @@ final class Runtime {
 		}
 	}
 
+	/** @return array<string, mixed> */
 	public static function run( string $product ): array {
 		return self::run_internal( $product, 0 );
 	}
@@ -124,6 +149,7 @@ final class Runtime {
 		}
 	}
 
+	/** @return array<string, mixed> */
 	public static function flush_immediate( string $product ): array {
 		return self::flush_immediate_internal( $product, '' );
 	}
@@ -173,6 +199,7 @@ final class Runtime {
 		}
 	}
 
+	/** @return array<string, mixed> */
 	private static function run_internal( string $product, int $lock_wait_seconds, string $required_intent = '' ): array {
 		$runtime = self::product( $product );
 		if ( null === $runtime || ! $runtime['consent']->enabled() || ! $runtime['adapter']->signal_sharing_enabled() ) {
@@ -260,10 +287,11 @@ final class Runtime {
 				'permanent' => false,
 			);
 		} finally {
-			self::release_delivery_lock( $lock['name'] );
+			self::release_lock( $lock['name'] );
 		}
 	}
 
+	/** @return array<string, mixed> */
 	public static function state( string $product ): array {
 		$runtime = self::product( $product );
 		return null === $runtime ? array() : $runtime['state']->all();
@@ -279,19 +307,56 @@ final class Runtime {
 		CounterStore::delete_product( $product );
 	}
 
+	/**
+	 * @param array<string, mixed> $descriptor Product registration.
+	 * @return object|null
+	 */
 	private static function adapter( array $descriptor ) {
 		if ( isset( $descriptor['adapter'] ) && $descriptor['adapter'] instanceof ProductAdapterInterface ) {
 			return $descriptor['adapter'];
 		}
-		$class = isset( $descriptor['adapter_class'] ) ? (string) $descriptor['adapter_class'] : '';
+		$class = is_string( $descriptor['adapter_class'] ?? null ) ? $descriptor['adapter_class'] : '';
 		return '' !== $class && class_exists( $class ) ? new $class() : null;
 	}
 
+	/** @return ProductRuntime|null */
 	private static function product( string $product ) {
 		return isset( self::$products[ $product ] ) ? self::$products[ $product ] : null;
 	}
 
+	/**
+	 * @param callable():bool $operation Short option update without network I/O.
+	 */
+	public static function with_state_lock( string $scope, callable $operation ): bool {
+		static $active = array();
+		if ( isset( $active[ $scope ] ) ) {
+			return false;
+		}
+		$active[ $scope ] = true;
+		try {
+			$lock = self::acquire_lock( $scope, 1, true );
+			if ( ! $lock['ok'] ) {
+				return false;
+			}
+			try {
+				return $operation();
+			} finally {
+				self::release_lock( $lock['name'] );
+			}
+		} catch ( \Throwable $error ) {
+			return false;
+		} finally {
+			unset( $active[ $scope ] );
+		}
+	}
+
+	/** @return array{ok:bool,class:string,name:string} */
 	private static function acquire_delivery_lock( string $product, int $wait_seconds ): array {
+		return self::acquire_lock( $product, $wait_seconds, false );
+	}
+
+	/** @return array{ok:bool,class:string,name:string} */
+	private static function acquire_lock( string $scope, int $wait_seconds, bool $state ): array {
 		global $wpdb;
 		if (
 			! is_object( $wpdb )
@@ -308,7 +373,8 @@ final class Runtime {
 			);
 		}
 
-		$name = 'signls_sdk_delivery_' . substr( hash( 'sha256', (string) $wpdb->dbname . '|' . (string) $wpdb->options . '|' . $product ), 0, 32 );
+		$digest = hash( 'sha256', (string) $wpdb->dbname . '|' . (string) $wpdb->options . '|' . $scope );
+		$name   = $state ? 'signls_state_' . substr( $digest, 0, 40 ) : 'signls_sdk_delivery_' . substr( $digest, 0, 32 );
 		try {
 			$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s,%d)', $name, min( 1, max( 0, $wait_seconds ) ) ) );
 			if ( 1 === (int) $result && '1' === (string) $result ) {
@@ -332,7 +398,7 @@ final class Runtime {
 		}
 	}
 
-	private static function release_delivery_lock( string $name ): void {
+	private static function release_lock( string $name ): void {
 		if ( '' === $name ) {
 			return;
 		}
@@ -344,6 +410,7 @@ final class Runtime {
 		}
 	}
 
+	/** @param ProductRuntime $runtime Product runtime. */
 	private static function queue_immediate( string $product, array $runtime ): void {
 		$intent = $runtime['state']->mark_delivery_intent();
 		if ( '' === $intent ) {
@@ -415,7 +482,7 @@ final class Runtime {
 				$runtime['state']->rebind_product_version_transition( $intent );
 			}
 		} finally {
-			self::release_delivery_lock( $lock['name'] );
+			self::release_lock( $lock['name'] );
 		}
 
 		$runtime['scheduler']->relevant_change();
@@ -423,10 +490,10 @@ final class Runtime {
 	}
 
 	private static function has_established_signal_state( StateStore $state ): bool {
-		return (int) $state->get( 'last_acknowledged_at', 0 ) > 0
-			|| '' !== (string) $state->get( 'device_id', '' )
-			|| '' !== (string) $state->get( 'credential_id', '' )
-			|| '' !== (string) $state->get( 'pending_body', '' );
+		return (int) $state->scalar( 'last_acknowledged_at', 0 ) > 0
+			|| '' !== (string) $state->scalar( 'device_id', '' )
+			|| '' !== (string) $state->scalar( 'credential_id', '' )
+			|| '' !== (string) $state->scalar( 'pending_body', '' );
 	}
 
 	/**
@@ -459,12 +526,17 @@ final class Runtime {
 		);
 	}
 
+	/**
+	 * @param ProductRuntime $runtime Product runtime.
+	 * @param array<string, mixed> $result Delivery result.
+	 */
 	private static function schedule_failed_delivery( array $runtime, array $result ): void {
 		if ( ! $result['ok'] && empty( $result['permanent'] ) && empty( $result['quarantined'] ) ) {
-			$runtime['scheduler']->schedule_retry( (int) $runtime['state']->get( 'next_retry_at', time() + 900 ) );
+			$runtime['scheduler']->schedule_retry( (int) $runtime['state']->scalar( 'next_retry_at', time() + 900 ) );
 		}
 	}
 
+	/** @return array<string, mixed> */
 	private static function consent_required_result(): array {
 		return array(
 			'ok'        => false,

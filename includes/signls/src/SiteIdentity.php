@@ -30,53 +30,95 @@ final class SiteIdentity {
 	/** Fingerprint formula version. 1 = home_url('/') (SDK <= 1.1.12), 2 = stored home option (SDK >= 1.1.13). */
 	public const ORIGIN_VERSION = 2;
 
+	private const TRANSITION = 'signls_sdk_site_transition';
+
 	public function site_id(): string {
-		$current_origin          = $this->origin_fingerprint();
-		$stored_origin_candidate = get_option( self::ORIGIN_OPTION, '' );
-		$site_id_candidate       = get_option( self::ID_OPTION, '' );
-		$version_candidate       = get_option( self::ORIGIN_VERSION_OPTION, 0 );
-		$stored_origin           = is_scalar( $stored_origin_candidate ) ? (string) $stored_origin_candidate : '';
-		$site_id                 = is_scalar( $site_id_candidate ) ? (string) $site_id_candidate : '';
-		$version                 = is_scalar( $version_candidate ) ? (int) $version_candidate : 0;
-
-		if ( ! self::valid( $site_id ) ) {
-			$site_id = bin2hex( random_bytes( 16 ) );
-			self::replace_option( self::ID_OPTION, $site_id );
-			self::replace_option( self::ORIGIN_OPTION, $current_origin );
-			self::replace_option( self::ORIGIN_VERSION_OPTION, (string) self::ORIGIN_VERSION );
-			return $site_id;
+		$origin = $this->origin_fingerprint();
+		if ( '' === $origin ) {
+			return '';
 		}
-
-		if ( '' === $stored_origin || $version < self::ORIGIN_VERSION ) {
-			// First run on this formula, or an upgrade from an older formula: re-key, never rotate.
-			self::replace_option( self::ORIGIN_OPTION, $current_origin );
-			self::replace_option( self::ORIGIN_VERSION_OPTION, (string) self::ORIGIN_VERSION );
-			return $site_id;
-		}
-
-		if ( ! hash_equals( $stored_origin, $current_origin ) ) {
-			$rotated_at_candidate = get_option( self::ROTATED_AT_OPTION, 0 );
-			$rotated_at           = is_scalar( $rotated_at_candidate ) ? (int) $rotated_at_candidate : 0;
-			if ( time() - $rotated_at < DAY_IN_SECONDS ) {
-				self::notify( 'signls_sdk_v1_site_rotation_suppressed', 'origin_changed', $stored_origin, $current_origin );
-				return $site_id;
+		$id = '';
+		$ok = StateStore::exclusive(
+			self::ID_OPTION,
+			static function () use ( $origin, &$id ): bool {
+				foreach ( array( self::TRANSITION, self::ID_OPTION, self::ORIGIN_OPTION, self::ORIGIN_VERSION_OPTION, self::ROTATED_AT_OPTION ) as $name ) {
+					StateStore::refresh_option( $name );
+				}
+				$pending = get_option( self::TRANSITION, false );
+				if ( false !== $pending && ( ! is_array( $pending ) || ! self::finish_transition( $pending ) ) ) {
+					return false;
+				}
+				$id = self::resolve( $origin );
+				return '' !== $id;
 			}
-			$site_id = bin2hex( random_bytes( 16 ) );
-			self::replace_option( self::ID_OPTION, $site_id );
-			self::replace_option( self::ORIGIN_OPTION, $current_origin );
-			self::replace_option( self::ORIGIN_VERSION_OPTION, (string) self::ORIGIN_VERSION );
-			self::replace_option( self::ROTATED_AT_OPTION, (string) time() );
-			self::notify( 'signls_sdk_v1_site_rotated', 'origin_changed', $stored_origin, $current_origin );
+		);
+		return $ok ? $id : '';
+	}
+
+	private static function resolve( string $origin ): string {
+		$stored   = get_option( self::ORIGIN_OPTION, '' );
+		$stored   = is_string( $stored ) ? $stored : '';
+		$id       = get_option( self::ID_OPTION, '' );
+		$valid    = is_string( $id ) && self::valid( $id );
+		$version  = get_option( self::ORIGIN_VERSION_OPTION, 0 );
+		$version  = is_scalar( $version ) ? (int) $version : 0;
+		$rotation = $valid && '' !== $stored && $version >= self::ORIGIN_VERSION;
+		if ( $rotation ) {
+			if ( hash_equals( $stored, $origin ) ) {
+				return $id;
+			}
+			$last = get_option( self::ROTATED_AT_OPTION, 0 );
+			if ( is_scalar( $last ) && time() - (int) $last < DAY_IN_SECONDS ) {
+				self::notify( 'signls_sdk_v1_site_rotation_suppressed', 'origin_changed', $stored, $origin );
+				return $id;
+			}
 		}
 
-		return $site_id;
+		// Preserve the original options for older loaders. Retry the same ID after an interrupted write.
+		$next = array(
+			'id'       => $valid && ! $rotation ? $id : bin2hex( random_bytes( 16 ) ),
+			'origin'   => $origin,
+			'previous' => $stored,
+			'rotated'  => $rotation ? time() : 0,
+		);
+		if ( ! add_option( self::TRANSITION, $next, '', false ) || get_option( self::TRANSITION ) !== $next ) {
+			return '';
+		}
+		return self::finish_transition( $next ) ? $next['id'] : '';
+	}
+
+	/** @param array<mixed> $next Persisted site transition. */
+	private static function finish_transition( array $next ): bool {
+		if ( ! isset( $next['id'], $next['origin'], $next['previous'], $next['rotated'] )
+			|| ! is_string( $next['id'] ) || ! self::valid( $next['id'] )
+			|| ! is_string( $next['origin'] ) || ! preg_match( '/^[a-f0-9]{64}$/D', $next['origin'] )
+			|| ! is_string( $next['previous'] ) || ! is_int( $next['rotated'] ) || $next['rotated'] < 0 ) {
+			return false;
+		}
+		if ( ! self::replace_option( self::ID_OPTION, $next['id'] )
+			|| ! self::replace_option( self::ORIGIN_OPTION, $next['origin'] )
+			|| ! self::replace_option( self::ORIGIN_VERSION_OPTION, (string) self::ORIGIN_VERSION )
+			|| ( $next['rotated'] && ! self::replace_option( self::ROTATED_AT_OPTION, (string) $next['rotated'] ) )
+			|| ! delete_option( self::TRANSITION ) ) {
+			return false;
+		}
+		if ( $next['rotated'] ) {
+			self::notify( 'signls_sdk_v1_site_rotated', 'origin_changed', $next['previous'], $next['origin'] );
+		}
+		return true;
 	}
 
 	/**
 	 * Version-2 fingerprint: HMAC of the normalized stored home option.
 	 */
 	public function origin_fingerprint(): string {
-		$salt = function_exists( 'wp_salt' ) ? (string) wp_salt( 'auth' ) : 'signls-test-salt';
+		if ( ! function_exists( 'wp_salt' ) ) {
+			return '';
+		}
+		$salt = (string) wp_salt( 'auth' );
+		if ( '' === $salt ) {
+			return '';
+		}
 		return hash_hmac( 'sha256', 'v2|' . self::normalized_origin( self::stored_home() ), $salt );
 	}
 
@@ -85,6 +127,13 @@ final class SiteIdentity {
 	 * Kept only so an upgrade can tell a continued install from a pre-upgrade clone.
 	 */
 	public function legacy_origin_fingerprint(): string {
+		if ( ! function_exists( 'wp_salt' ) ) {
+			return '';
+		}
+		$salt = (string) wp_salt( 'auth' );
+		if ( '' === $salt ) {
+			return '';
+		}
 		$origin = function_exists( 'home_url' ) ? (string) home_url( '/' ) : 'http://local/';
 		$parts  = wp_parse_url( $origin );
 		$parts  = is_array( $parts ) ? $parts : array();
@@ -93,7 +142,6 @@ final class SiteIdentity {
 		$port   = isset( $parts['port'] ) ? (int) $parts['port'] : ( 'https' === $scheme ? 443 : 80 );
 		$path   = isset( $parts['path'] ) ? '/' . trim( (string) $parts['path'], '/' ) : '/';
 		$path   = '/' === $path ? $path : $path . '/';
-		$salt   = function_exists( 'wp_salt' ) ? (string) wp_salt( 'auth' ) : 'signls-test-salt';
 		return hash_hmac( 'sha256', $scheme . '://' . $host . ':' . $port . $path, $salt );
 	}
 
@@ -147,15 +195,22 @@ final class SiteIdentity {
 	 */
 	private static function notify( string $hook, string $reason, string $old_fingerprint, string $new_fingerprint ): void {
 		if ( function_exists( 'do_action' ) ) {
-			do_action( $hook, $reason, substr( $old_fingerprint, 0, 12 ), substr( $new_fingerprint, 0, 12 ) );
+			if ( 'signls_sdk_v1_site_rotated' === $hook ) {
+				do_action( 'signls_sdk_v1_site_rotated', $reason, substr( $old_fingerprint, 0, 12 ), substr( $new_fingerprint, 0, 12 ) );
+			} else {
+				do_action( 'signls_sdk_v1_site_rotation_suppressed', $reason, substr( $old_fingerprint, 0, 12 ), substr( $new_fingerprint, 0, 12 ) );
+			}
 		}
 	}
 
 	private static function replace_option( string $name, string $value ): bool {
-		if ( false === get_option( $name, false ) ) {
-			return add_option( $name, $value, '', false );
+		$current = get_option( $name, false );
+		if ( $current === $value ) {
+			return true;
 		}
-		return update_option( $name, $value, false );
+		$saved = false === $current ? add_option( $name, $value, '', false ) : update_option( $name, $value, false );
+		StateStore::refresh_option( $name );
+		return $saved && get_option( $name, false ) === $value;
 	}
 
 	private static function valid( string $value ): bool {

@@ -11,14 +11,24 @@ defined( 'ABSPATH' ) || exit;
 if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 	final class Signls_Sdk_Loader {
 
+		/** @var array<string, array{version:string, bootstrap:string}> */
 		private static $candidates = array();
 
+		/** @var array<string, array<string, mixed>> */
 		private static $descriptors = array();
 
+		/** @var bool */
 		private static $booted = false;
 
+		/** @var bool */
 		private static $hooked = false;
 
+		/**
+		 * @param mixed $version SDK version.
+		 * @param mixed $bootstrap SDK entry point.
+		 * @param mixed $minimum_php Minimum PHP version.
+		 * @return void
+		 */
 		public static function add_candidate( $version, $bootstrap, $minimum_php = '7.4.0' ) {
 			if ( ! is_string( $version ) || ! is_string( $bootstrap ) || ! is_string( $minimum_php ) ) {
 				return;
@@ -34,8 +44,12 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			);
 		}
 
+		/**
+		 * @param array<string, mixed> $descriptor Product registration.
+		 * @return bool
+		 */
 		public static function register( array $descriptor ) {
-			$product = isset( $descriptor['product_slug'] ) ? (string) $descriptor['product_slug'] : '';
+			$product = is_scalar( $descriptor['product_slug'] ?? null ) ? (string) $descriptor['product_slug'] : '';
 			if ( ! preg_match( '/^[a-z0-9][a-z0-9-]{1,63}$/', $product ) ) {
 				return false;
 			}
@@ -48,6 +62,7 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			return true;
 		}
 
+		/** @return void */
 		public static function boot() {
 			if ( self::$booted ) {
 				return;
@@ -71,11 +86,13 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			}
 		}
 
+		/** @return string|null */
 		public static function selected_version() {
 			$candidate = self::best_candidate();
 			return null === $candidate ? null : $candidate['version'];
 		}
 
+		/** @return void */
 		private static function schedule_boot() {
 			if ( self::$booted ) {
 				return;
@@ -92,6 +109,7 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			}
 		}
 
+		/** @return array{version:string, bootstrap:string}|null */
 		private static function best_candidate() {
 			if ( empty( self::$candidates ) ) {
 				return null;
@@ -108,9 +126,13 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			return $candidates[0];
 		}
 
+		/**
+		 * @param array<string, mixed> $descriptor Product registration.
+		 * @return bool
+		 */
 		private static function boot_descriptor( array $descriptor ) {
 			try {
-				$adapter_file = isset( $descriptor['adapter_file'] ) ? (string) $descriptor['adapter_file'] : '';
+				$adapter_file = is_scalar( $descriptor['adapter_file'] ?? null ) ? (string) $descriptor['adapter_file'] : '';
 				if ( '' !== $adapter_file && ! self::require_file( $adapter_file ) ) {
 					return false;
 				}
@@ -121,6 +143,10 @@ if ( ! class_exists( 'Signls_Sdk_Loader', false ) ) {
 			}
 		}
 
+		/**
+		 * @param mixed $path Local PHP file.
+		 * @return bool
+		 */
 		private static function require_file( $path ) {
 			if ( ! is_string( $path ) || ! is_file( $path ) ) {
 				return false;
@@ -146,4 +172,4 @@ require_once __DIR__ . '/bridge-1-1-5.php';
 require_once __DIR__ . '/bridge-1-1-6.php';
 require_once __DIR__ . '/bridge-1-1-7.php';
 
-Signls_Sdk_Loader::add_candidate( '1.1.17', __DIR__ . '/sdk.php', '7.4.0' );
+Signls_Sdk_Loader::add_candidate( '1.1.18', __DIR__ . '/sdk.php', '7.4.0' );

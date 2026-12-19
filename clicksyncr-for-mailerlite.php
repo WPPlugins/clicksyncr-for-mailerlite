@@ -3,7 +3,7 @@
  * Plugin Name: ClickSyncr for MailerLite – Contact Form 7, WPForms, Gravity Forms, Ninja Forms, Fluent Forms, Formidable & Forminator
  * Plugin URI: https://clicksyncr.com/integrations/mailerlite
  * Description: Connect your forms to MailerLite. Sync every submission from Contact Form 7, WPForms, Gravity Forms, Ninja Forms, Fluent Forms, Formidable, or Forminator to a MailerLite group as a subscriber, with field mapping and consent control.
- * Version: 26.12.17.15
+ * Version: 26.12.19.11
  * Author: ClickSyncr
  * Author URI: https://profiles.wordpress.org/clicksyncr
  * License: GPL v2 or later

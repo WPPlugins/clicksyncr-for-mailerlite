@@ -12,10 +12,13 @@ defined( 'ABSPATH' ) || exit;
 
 final class StateStore {
 
+	/** @var string */
 	private $product;
 
+	/** @var string */
 	private $option_name;
 
+	/** @var string */
 	private $delivery_intent_option_name;
 
 	/** @var string */
@@ -215,34 +218,52 @@ final class StateStore {
 		return $this->replace_product_version_observation( $observation );
 	}
 
+	/** @return array<string, mixed> */
 	public function all(): array {
 		$value = get_option( $this->option_name, array() );
 		return is_array( $value ) ? $value : array();
 	}
 
+	/**
+	 * @param mixed $default Default value.
+	 * @return mixed
+	 */
 	public function get( string $key, $default = null ) {
 		$state = $this->all();
 		return array_key_exists( $key, $state ) ? $state[ $key ] : $default;
 	}
 
+	/**
+	 * @param scalar $default Default value for missing or malformed fields.
+	 * @return scalar
+	 */
+	public function scalar( string $key, $default ) {
+		$value = $this->get( $key, $default );
+		return is_scalar( $value ) ? $value : $default;
+	}
+
+	/** @param mixed $value Option field. */
 	public function set( string $key, $value ): bool {
-		$state         = $this->all();
-		$state[ $key ] = $value;
-		return $this->replace( $state );
+		return $this->set_many( array( $key => $value ) );
 	}
 
+	/** @param array<string, mixed> $values Updated fields. */
 	public function set_many( array $values ): bool {
-		return $this->replace( array_merge( $this->all(), $values ) );
+		$before = $this->all();
+		return $this->commit( $before, array_merge( $before, $values ) );
 	}
 
+	/** @param list<string> $keys Fields to remove. */
 	public function delete_keys( array $keys ): bool {
-		$state = $this->all();
+		$before = $this->all();
+		$state  = $before;
 		foreach ( $keys as $key ) {
 			unset( $state[ $key ] );
 		}
-		return $this->replace( $state );
+		return $this->commit( $before, $state );
 	}
 
+	/** @return list<string> */
 	public static function pending_keys(): array {
 		return array(
 			'pending_sequence',
@@ -265,28 +286,31 @@ final class StateStore {
 	}
 
 	public function apply_clock_correction( int $offset, bool $clear_pending ): bool {
-		$state                 = $this->all();
+		$before                = $this->all();
+		$state                 = $before;
 		$state['clock_offset'] = $offset;
 		if ( $clear_pending ) {
 			foreach ( self::pending_keys() as $key ) {
 				unset( $state[ $key ] );
 			}
 		}
-		return $this->replace( $state );
+		return $this->commit( $before, $state );
 	}
 
 	public function reconcile_sequence( int $expected_sequence ): bool {
-		$state                               = $this->all();
+		$before                              = $this->all();
+		$state                               = $before;
 		$state['last_acknowledged_sequence'] = max( 0, $expected_sequence - 1 );
 		foreach ( self::pending_keys() as $key ) {
 			unset( $state[ $key ] );
 		}
-		return $this->replace( $state );
+		return $this->commit( $before, $state );
 	}
 
 	public function acknowledge( int $sequence, int $received_at ): bool {
-		$state = $this->all();
-		if ( $sequence < 1 || (int) ( $state['pending_sequence'] ?? 0 ) !== $sequence ) {
+		$before = $this->all();
+		$state  = $before;
+		if ( $sequence < 1 || ! is_numeric( $state['pending_sequence'] ?? null ) || (int) $state['pending_sequence'] !== $sequence ) {
 			return false;
 		}
 		$state['last_acknowledged_sequence'] = $sequence;
@@ -296,7 +320,7 @@ final class StateStore {
 		foreach ( array_merge( self::pending_keys(), array( 'rekey_unverified_at' ) ) as $key ) {
 			unset( $state[ $key ] );
 		}
-		return $this->replace( $state );
+		return $this->commit( $before, $state );
 	}
 
 	public function delete(): bool {
@@ -306,12 +330,50 @@ final class StateStore {
 		return $state_deleted || $intent_deleted || $version_deleted;
 	}
 
-	private function replace( array $state ): bool {
-		if ( false === get_option( $this->option_name, false ) ) {
-			return add_option( $this->option_name, $state, '', false );
+	/**
+	 * Serialize short option updates independently of the longer delivery lock.
+	 *
+	 * @param callable():bool $operation Critical section without network I/O.
+	 */
+	public static function exclusive( string $scope, callable $operation ): bool {
+		return Runtime::with_state_lock( $scope, $operation );
+	}
+
+	/** Invalidate per-request misses as well as previously cached values. */
+	public static function refresh_option( string $name ): void {
+		wp_cache_delete( $name, 'options' );
+		$missing = wp_cache_get( 'notoptions', 'options' );
+		if ( is_array( $missing ) && isset( $missing[ $name ] ) ) {
+			wp_cache_delete( 'notoptions', 'options' );
 		}
-		return update_option( $this->option_name, $state, false )
-			|| get_option( $this->option_name, array() ) === $state;
+	}
+
+	/**
+	 * @param array<string, mixed> $before Expected state.
+	 * @param array<string, mixed>      $after Replacement state.
+	 * @param array<string, mixed>|null $winner Concurrent state only on a confirmed conflict.
+	 */
+	public function commit( array $before, array $after, ?array &$winner = null ): bool {
+		$winner = null;
+		return self::exclusive(
+			$this->option_name,
+			function () use ( $before, $after, &$winner ): bool {
+				self::refresh_option( $this->option_name );
+				$current = get_option( $this->option_name, false );
+				if ( ( false === $current ? array() : $current ) !== $before ) {
+					$winner = is_array( $current ) ? $current : null;
+					return false;
+				}
+				if ( $current === $after ) {
+					return true;
+				}
+				$saved = false === $current
+					? add_option( $this->option_name, $after, '', false )
+					: update_option( $this->option_name, $after, false );
+				self::refresh_option( $this->option_name );
+				return $saved && get_option( $this->option_name, false ) === $after;
+			}
+		);
 	}
 
 	/**
